@@ -1,18 +1,45 @@
 const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth');
-const Ride = require('../models/Ride');
-const User = require('../models/User');
+const { admin, db } = require('../firebaseAdmin');
 
-// Helper: combine ride date + time string into a JS Date for expiry comparison
-function getRideDateTime(ride) {
-  const [hours, minutes] = ride.time.split(':');
-  const dt = new Date(ride.date);
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+// Combine ride date + time string into a JS Date for expiry comparison
+function getRideDateTime(rideData) {
+  const [hours, minutes] = rideData.time.split(':');
+  const dt = rideData.date.toDate(); // Firestore Timestamp → JS Date
   dt.setHours(parseInt(hours), parseInt(minutes), 0, 0);
   return dt;
 }
 
-// POST /api/rides — Create a ride (auth required)
+// Fetch a user profile from Firestore by uid
+async function fetchUserProfile(uid) {
+  const doc = await db.collection('users').doc(uid).get();
+  if (!doc.exists) return { id: uid, name: 'Unknown', email: '', phone: '' };
+  return { id: uid, ...doc.data() };
+}
+
+// Transform a Firestore ride doc into the shape the frontend expects
+// (populates host and joiners with profile data)
+async function populateRide(docSnap) {
+  const data = docSnap.data();
+  const [host, joiners] = await Promise.all([
+    fetchUserProfile(data.hostId),
+    Promise.all((data.joiners || []).map(uid => fetchUserProfile(uid))),
+  ]);
+
+  return {
+    _id: docSnap.id,
+    ...data,
+    date: data.date.toDate().toISOString(),
+    createdAt: data.createdAt ? data.createdAt.toDate().toISOString() : null,
+    hostId: host,
+    joiners,
+  };
+}
+
+// ─── POST /api/rides ──────────────────────────────────────────────────────────
 router.post('/', auth, async (req, res) => {
   const { destination, date, time, vehicleType, totalSeats } = req.body;
 
@@ -21,221 +48,260 @@ router.post('/', auth, async (req, res) => {
       return res.status(400).json({ message: 'All fields are required.' });
     }
 
-    const ride = await Ride.create({
-      hostId: req.user._id,
+    const validVehicles = ['Auto', 'Cab Mini', 'Cab SUV'];
+    if (!validVehicles.includes(vehicleType)) {
+      return res.status(400).json({ message: 'Invalid vehicle type.' });
+    }
+
+    const seats = Number(totalSeats);
+    if (isNaN(seats) || seats < 1) {
+      return res.status(400).json({ message: 'Total seats must be at least 1.' });
+    }
+
+    if (!/^([01]\d|2[0-3]):([0-5]\d)$/.test(time)) {
+      return res.status(400).json({ message: 'Time must be in HH:MM format.' });
+    }
+
+    const rideRef = await db.collection('rides').add({
+      hostId: req.user.uid,
       destination: destination.trim(),
-      date: new Date(date),
+      date: admin.firestore.Timestamp.fromDate(new Date(date)),
       time,
       vehicleType,
-      totalSeats: Number(totalSeats),
-      availableSeats: Number(totalSeats),
+      totalSeats: seats,
+      availableSeats: seats,
       joiners: [],
-      status: 'Active'
+      status: 'Active',
+      createdAt: admin.firestore.FieldValue.serverTimestamp(),
     });
 
-    const populatedRide = await Ride.findById(ride._id)
-      .populate('hostId', 'name email phone')
-      .populate('joiners', 'name email phone');
-
-    res.status(201).json(populatedRide);
+    const rideSnap = await rideRef.get();
+    const populated = await populateRide(rideSnap);
+    res.status(201).json(populated);
   } catch (err) {
-    if (err.name === 'ValidationError') {
-      const messages = Object.values(err.errors).map(e => e.message);
-      return res.status(400).json({ message: messages.join('. ') });
-    }
     console.error('Create ride error:', err);
     res.status(500).json({ message: 'Server error creating ride.' });
   }
 });
 
-// GET /api/rides — Get all active rides (optional: ?date=YYYY-MM-DD&destination=)
+// ─── GET /api/rides ───────────────────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
     const { date, destination } = req.query;
     const now = new Date();
 
-    // Build base filter: not expired
-    const filter = { status: { $ne: 'Expired' } };
+    // Fetch all rides — filter status/date/destination in memory to avoid
+    // Firestore composite index requirements
+    const snapshot = await db.collection('rides').get();
 
-    if (destination) {
-      filter.destination = { $regex: destination.trim(), $options: 'i' };
-    }
-
-    if (date) {
-      const start = new Date(date);
-      start.setHours(0, 0, 0, 0);
-      const end = new Date(date);
-      end.setHours(23, 59, 59, 999);
-      filter.date = { $gte: start, $lte: end };
-    }
-
-    let rides = await Ride.find(filter)
-      .populate('hostId', 'name email phone')
-      .populate('joiners', 'name email phone')
-      .sort({ date: 1, time: 1 });
-
-    // Auto-expiry: filter out rides whose date+time has passed and mark them
     const activeRides = [];
-    for (const ride of rides) {
-      const rideDateTime = getRideDateTime(ride);
-      if (rideDateTime < now && ride.status !== 'Expired') {
-        // Mark as expired (async, don't await to keep response fast)
-        Ride.findByIdAndUpdate(ride._id, { status: 'Expired' }).exec();
-      } else if (rideDateTime >= now) {
-        activeRides.push(ride);
+    const expirePromises = [];
+
+    for (const doc of snapshot.docs) {
+      const data = doc.data();
+
+      // Skip already-expired rides
+      if (data.status === 'Expired') continue;
+
+      let rideDateTime;
+      try {
+        rideDateTime = getRideDateTime(data);
+      } catch (e) {
+        console.warn('Skipping malformed ride doc:', doc.id, e.message);
+        continue;
       }
+
+      // Auto-expire past rides
+      if (rideDateTime < now) {
+        expirePromises.push(doc.ref.update({ status: 'Expired' }));
+        continue;
+      }
+
+      // Filter by date if provided
+      if (date) {
+        const filterDate = new Date(date);
+        const rideDate = data.date.toDate();
+        if (
+          rideDate.getFullYear() !== filterDate.getFullYear() ||
+          rideDate.getMonth() !== filterDate.getMonth() ||
+          rideDate.getDate() !== filterDate.getDate()
+        ) continue;
+      }
+
+      // Filter by destination if provided
+      if (destination) {
+        const regex = new RegExp(destination.trim(), 'i');
+        if (!regex.test(data.destination)) continue;
+      }
+
+      activeRides.push(doc);
     }
 
-    // For each ride, only reveal host/joiner contacts to the requester
-    // (here we return full populated data; frontend filters contact visibility)
-    res.json(activeRides);
+    // Fire-and-forget expiry updates
+    if (expirePromises.length) Promise.all(expirePromises).catch(console.error);
+
+    // Populate all active rides in parallel
+    const populated = await Promise.all(activeRides.map(doc => populateRide(doc)));
+
+    // Sort by date then time
+    populated.sort((a, b) => {
+      const da = new Date(a.date);
+      const db2 = new Date(b.date);
+      if (da - db2 !== 0) return da - db2;
+      return a.time.localeCompare(b.time);
+    });
+
+    res.json(populated);
   } catch (err) {
     console.error('Get rides error:', err);
     res.status(500).json({ message: 'Server error fetching rides.' });
   }
 });
 
-// PUT /api/rides/:id/join — Join a ride (auth required)
+// ─── PUT /api/rides/:id/join ──────────────────────────────────────────────────
 router.put('/:id/join', auth, async (req, res) => {
   try {
-    const ride = await Ride.findById(req.params.id);
+    const rideRef = db.collection('rides').doc(req.params.id);
+    const rideSnap = await rideRef.get();
 
-    if (!ride) {
+    if (!rideSnap.exists) {
       return res.status(404).json({ message: 'Ride not found.' });
     }
 
-    // Check ride is still active
+    const ride = rideSnap.data();
+
     if (ride.status !== 'Active') {
       return res.status(400).json({ message: `This ride is ${ride.status.toLowerCase()} and cannot be joined.` });
     }
 
-    // Auto-expiry check
     const rideDateTime = getRideDateTime(ride);
     if (rideDateTime < new Date()) {
-      ride.status = 'Expired';
-      await ride.save();
+      await rideRef.update({ status: 'Expired' });
       return res.status(400).json({ message: 'This ride has already departed.' });
     }
 
-    const userId = req.user._id.toString();
+    const userId = req.user.uid;
 
-    // Self-join prevention
-    if (ride.hostId.toString() === userId) {
+    if (ride.hostId === userId) {
       return res.status(400).json({ message: "You can't join your own ride." });
     }
 
-    // Double-join prevention
-    if (ride.joiners.map(id => id.toString()).includes(userId)) {
+    if ((ride.joiners || []).includes(userId)) {
       return res.status(400).json({ message: "You've already joined this ride." });
     }
 
-    // Seat availability check
     if (ride.availableSeats <= 0) {
       return res.status(400).json({ message: 'No seats available on this ride.' });
     }
 
-    // Join the ride
-    ride.joiners.push(req.user._id);
-    ride.availableSeats -= 1;
+    const newJoiners = [...(ride.joiners || []), userId];
+    const newAvailable = ride.availableSeats - 1;
+    const newStatus = newAvailable === 0 ? 'Full' : 'Active';
 
-    if (ride.availableSeats === 0) {
-      ride.status = 'Full';
-    }
+    await rideRef.update({
+      joiners: newJoiners,
+      availableSeats: newAvailable,
+      status: newStatus,
+    });
 
-    await ride.save();
-
-    const updatedRide = await Ride.findById(ride._id)
-      .populate('hostId', 'name email phone')
-      .populate('joiners', 'name email phone');
-
-    res.json(updatedRide);
+    const updatedSnap = await rideRef.get();
+    const populated = await populateRide(updatedSnap);
+    res.json(populated);
   } catch (err) {
     console.error('Join ride error:', err);
     res.status(500).json({ message: 'Server error joining ride.' });
   }
 });
 
-// PUT /api/rides/:id/leave — Leave a ride (joiner only)
+// ─── PUT /api/rides/:id/leave ─────────────────────────────────────────────────
 router.put('/:id/leave', auth, async (req, res) => {
   try {
-    const ride = await Ride.findById(req.params.id);
-    if (!ride) return res.status(404).json({ message: 'Ride not found.' });
+    const rideRef = db.collection('rides').doc(req.params.id);
+    const rideSnap = await rideRef.get();
 
-    const userId = req.user._id.toString();
+    if (!rideSnap.exists) return res.status(404).json({ message: 'Ride not found.' });
 
-    // Must be a joiner (not the host)
-    if (!ride.joiners.map(id => id.toString()).includes(userId)) {
-      return res.status(400).json({ message: "You are not a member of this ride." });
+    const ride = rideSnap.data();
+    const userId = req.user.uid;
+
+    if (!(ride.joiners || []).includes(userId)) {
+      return res.status(400).json({ message: 'You are not a member of this ride.' });
     }
 
-    ride.joiners = ride.joiners.filter(id => id.toString() !== userId);
-    ride.availableSeats += 1;
+    const newJoiners = (ride.joiners || []).filter(id => id !== userId);
+    const newAvailable = ride.availableSeats + 1;
+    const newStatus = ride.status === 'Full' ? 'Active' : ride.status;
 
-    // Re-open if it was Full
-    if (ride.status === 'Full') ride.status = 'Active';
+    await rideRef.update({
+      joiners: newJoiners,
+      availableSeats: newAvailable,
+      status: newStatus,
+    });
 
-    await ride.save();
-
-    const updatedRide = await Ride.findById(ride._id)
-      .populate('hostId', 'name email phone')
-      .populate('joiners', 'name email phone');
-
-    res.json(updatedRide);
+    const updatedSnap = await rideRef.get();
+    const populated = await populateRide(updatedSnap);
+    res.json(populated);
   } catch (err) {
     console.error('Leave ride error:', err);
     res.status(500).json({ message: 'Server error leaving ride.' });
   }
 });
 
-// PUT /api/rides/:id/remove/:userId — Host removes a joiner
+// ─── PUT /api/rides/:id/remove/:userId ───────────────────────────────────────
 router.put('/:id/remove/:userId', auth, async (req, res) => {
   try {
-    const ride = await Ride.findById(req.params.id);
-    if (!ride) return res.status(404).json({ message: 'Ride not found.' });
+    const rideRef = db.collection('rides').doc(req.params.id);
+    const rideSnap = await rideRef.get();
 
-    // Only the host can remove
-    if (ride.hostId.toString() !== req.user._id.toString()) {
+    if (!rideSnap.exists) return res.status(404).json({ message: 'Ride not found.' });
+
+    const ride = rideSnap.data();
+
+    if (ride.hostId !== req.user.uid) {
       return res.status(403).json({ message: 'Only the ride host can remove members.' });
     }
 
     const targetId = req.params.userId;
-    if (!ride.joiners.map(id => id.toString()).includes(targetId)) {
+    if (!(ride.joiners || []).includes(targetId)) {
       return res.status(400).json({ message: 'This user is not in the ride.' });
     }
 
-    ride.joiners = ride.joiners.filter(id => id.toString() !== targetId);
-    ride.availableSeats += 1;
+    const newJoiners = (ride.joiners || []).filter(id => id !== targetId);
+    const newAvailable = ride.availableSeats + 1;
+    const newStatus = ride.status === 'Full' ? 'Active' : ride.status;
 
-    if (ride.status === 'Full') ride.status = 'Active';
+    await rideRef.update({
+      joiners: newJoiners,
+      availableSeats: newAvailable,
+      status: newStatus,
+    });
 
-    await ride.save();
-
-    const updatedRide = await Ride.findById(ride._id)
-      .populate('hostId', 'name email phone')
-      .populate('joiners', 'name email phone');
-
-    res.json(updatedRide);
+    const updatedSnap = await rideRef.get();
+    const populated = await populateRide(updatedSnap);
+    res.json(populated);
   } catch (err) {
     console.error('Remove joiner error:', err);
     res.status(500).json({ message: 'Server error removing joiner.' });
   }
 });
 
-// DELETE /api/rides/:id — Delete a ride (auth required, host only)
+// ─── DELETE /api/rides/:id ────────────────────────────────────────────────────
 router.delete('/:id', auth, async (req, res) => {
   try {
-    const ride = await Ride.findById(req.params.id);
+    const rideRef = db.collection('rides').doc(req.params.id);
+    const rideSnap = await rideRef.get();
 
-    if (!ride) {
+    if (!rideSnap.exists) {
       return res.status(404).json({ message: 'Ride not found.' });
     }
 
-    // Only the host can delete
-    if (ride.hostId.toString() !== req.user._id.toString()) {
+    const ride = rideSnap.data();
+
+    if (ride.hostId !== req.user.uid) {
       return res.status(403).json({ message: 'Only the ride host can delete this ride.' });
     }
 
-    await Ride.findByIdAndDelete(req.params.id);
+    await rideRef.delete();
     res.json({ message: 'Ride deleted successfully.' });
   } catch (err) {
     console.error('Delete ride error:', err);

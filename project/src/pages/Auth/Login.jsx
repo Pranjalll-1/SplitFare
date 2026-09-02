@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { signInWithEmailAndPassword } from 'firebase/auth';
+import { auth } from '../../firebase';
 import axios from 'axios';
 import { useAuth } from '../../context/AuthContext';
 
@@ -19,11 +21,31 @@ export default function Login() {
     e.preventDefault();
     setLoading(true); setError('');
     try {
-      const { data } = await axios.post('/api/auth/login', form);
-      login(data.user, data.token);
+      // 1. Sign in with Firebase Client SDK — this validates email + password
+      const credential = await signInWithEmailAndPassword(auth, form.email, form.password);
+
+      // 2. Get the Firebase ID token to authenticate server requests
+      const idToken = await credential.user.getIdToken();
+
+      // 3. Fetch our extended profile (name, phone) from the server
+      const { data } = await axios.post('/api/auth/login', {}, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+
+      login(data.user, idToken);
       navigate('/dashboard');
     } catch (err) {
-      setError(err.response?.data?.message || 'Login failed. Please try again.');
+      // Map Firebase error codes to friendly messages
+      const code = err.code;
+      if (code === 'auth/user-not-found' || code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setError('Invalid email or password.');
+      } else if (code === 'auth/too-many-requests') {
+        setError('Too many failed attempts. Please try again later.');
+      } else if (code === 'auth/invalid-email') {
+        setError('Please enter a valid email address.');
+      } else {
+        setError(err.response?.data?.message || 'Login failed. Please try again.');
+      }
     } finally {
       setLoading(false);
     }

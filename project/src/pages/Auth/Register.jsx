@@ -1,5 +1,7 @@
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { signInWithEmailAndPassword } from 'firebase/auth';
+import { auth } from '../../firebase';
 import axios from 'axios';
 import { useAuth } from '../../context/AuthContext';
 
@@ -21,13 +23,30 @@ export default function Register() {
     if (form.password.length < 6)       { setError('Password must be at least 6 characters.'); return; }
     setLoading(true); setError('');
     try {
-      const { data } = await axios.post('/api/auth/register', {
+      // 1. Ask the server to create the Firebase Auth user + Firestore profile
+      await axios.post('/api/auth/register', {
         name: form.name, email: form.email, phone: form.phone, password: form.password,
       });
-      login(data.user, data.token);
+
+      // 2. Sign in on the client to obtain a Firebase ID token
+      const credential = await signInWithEmailAndPassword(auth, form.email, form.password);
+      const idToken = await credential.user.getIdToken();
+
+      // 3. Store user session
+      login(
+        { id: credential.user.uid, name: form.name, email: form.email, phone: form.phone },
+        idToken
+      );
       navigate('/dashboard');
     } catch (err) {
-      setError(err.response?.data?.message || 'Registration failed. Please try again.');
+      const code = err.code; // Firebase client errors
+      if (code === 'auth/email-already-in-use') {
+        setError('An account with this email already exists.');
+      } else if (code === 'auth/invalid-email') {
+        setError('Please enter a valid email address.');
+      } else {
+        setError(err.response?.data?.message || 'Registration failed. Please try again.');
+      }
     } finally {
       setLoading(false);
     }

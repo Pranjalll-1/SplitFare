@@ -1,4 +1,7 @@
 import { createContext, useContext, useState, useEffect } from 'react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { auth } from '../firebase';
+import axios from 'axios';
 
 const AuthContext = createContext(null);
 
@@ -8,27 +11,42 @@ export const AuthProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const storedToken = localStorage.getItem('splitfare_token');
-    const storedUser = localStorage.getItem('splitfare_user');
-    if (storedToken && storedUser) {
-      setToken(storedToken);
-      setUser(JSON.parse(storedUser));
-    }
-    setLoading(false);
+    // Listen to Firebase auth state — fires on every page load/reload
+    const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
+      if (firebaseUser) {
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          // Fetch our extended profile (name, phone) from the server
+          const { data } = await axios.get('/api/auth/profile', {
+            headers: { Authorization: `Bearer ${idToken}` },
+          });
+          setToken(idToken);
+          setUser(data.user);
+        } catch (err) {
+          console.error('Profile fetch error:', err);
+          setUser(null);
+          setToken(null);
+        }
+      } else {
+        setUser(null);
+        setToken(null);
+      }
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
   }, []);
 
-  const login = (userData, tokenData) => {
+  // Called by Register/Login after successful Firebase sign-in
+  const login = (userData, idToken) => {
     setUser(userData);
-    setToken(tokenData);
-    localStorage.setItem('splitfare_token', tokenData);
-    localStorage.setItem('splitfare_user', JSON.stringify(userData));
+    setToken(idToken);
   };
 
-  const logout = () => {
+  const logout = async () => {
+    await signOut(auth);
     setUser(null);
     setToken(null);
-    localStorage.removeItem('splitfare_token');
-    localStorage.removeItem('splitfare_user');
   };
 
   return (

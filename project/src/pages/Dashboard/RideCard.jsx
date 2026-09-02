@@ -17,8 +17,8 @@ export default function RideCard({ ride, onJoin, onDelete }) {
   const [deleting, setDeleting]     = useState(false);
   const [localError, setLocalError] = useState('');
 
-  const isHost   = user && ride.hostId?._id === user.id;
-  const isJoiner = user && ride.joiners?.some(j => j._id === user.id);
+  const isHost   = user && ride.hostId?.id === user.id;
+  const isJoiner = user && ride.joiners?.some(j => j.id === user.id);
   const isMember = isHost || isJoiner;
   const canJoin  = isAuthenticated && !isHost && !isJoiner && ride.availableSeats > 0 && ride.status === 'Active';
 
@@ -163,7 +163,7 @@ export default function RideCard({ ride, onJoin, onDelete }) {
                   {/* Host-only: remove button per joiner */}
                   {isHost && (
                     <button
-                      onClick={() => handleRemove(j._id)}
+                      onClick={() => handleRemove(j.id)}
                       title="Remove from ride"
                       className="flex-shrink-0 w-5 h-5 rounded flex items-center justify-center text-ink-500 hover:bg-red-100 hover:text-red-600 transition-colors text-xs font-bold leading-none"
                     >
